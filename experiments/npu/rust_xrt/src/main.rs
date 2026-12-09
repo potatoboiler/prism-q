@@ -1,8 +1,6 @@
 //! Direct Rust -> XRT C++ shim -> 32-tile XDNA 2 (NPU2) BF16->FP32 2M Ozaki-II ZGEMM.
 //!
-//! Zero Python at runtime. Compiles with zero external crate dependencies.
-//! Encodes directly into XRT-mapped DMA buffers (zero-copy) and reconstructs full 53-bit
-//! IEEE-754 complex128 via multi-threaded sign-aware Garner CRT in pure Rust.
+//! Zero Python at runtime. Barrett-reduced encode & 15-step borrow-negated Garner CRT.
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
@@ -28,7 +26,7 @@ const NUM_MOD: usize = 15;
 const CALLS: usize = 2 * NUM_MOD; // 30
 const SCALE_BITS: i32 = 53;
 
-const PRIMES: [i64; NUM_MOD] = [
+const PRIMES: [i32; NUM_MOD] = [
     509, 461, 457, 449, 433, 421, 409, 401, 397, 389, 373, 353, 349, 337, 317,
 ];
 
@@ -109,36 +107,70 @@ fn mod_pow(mut base: i64, mut exp: i64, m: i64) -> i64 {
     res
 }
 
-fn mod_inv(a: i64, p: i64) -> i64 {
-    mod_pow(a, p - 2, p)
+fn mod_inv(a: i32, p: i32) -> i32 {
+    mod_pow(a as i64, (p - 2) as i64, p as i64) as i32
 }
 
-fn find_sqrt_neg1(p: i64) -> i64 {
+fn find_sqrt_neg1(p: i32) -> i32 {
     for s in 2..p {
-        if (s * s) % p == p - 1 {
+        if ((s as i64 * s as i64) % p as i64) == (p - 1) as i64 {
             return s;
         }
     }
     unreachable!()
 }
 
+/// Fast Barrett reduction for non-negative u < 2^31 mod p (p <= 509): 0 idiv instructions!
+#[inline(always)]
+fn barrett_u32(u: u32, p: u32, mu32: u64) -> i32 {
+    let q = ((u as u64 * mu32) >> 32) as u32;
+    let mut r = u - q * p;
+    if r >= p {
+        r -= p;
+    }
+    r as i32
+}
+
+/// Fast signed Barrett reduction for |x| < 2^60 mod p (p <= 509): 1 u128 mul-hi, 0 idiv!
+#[inline(always)]
+fn barrett_i64_pos(x: i64, p: u64, mu64: u128) -> i32 {
+    let neg = x < 0;
+    let u = x.unsigned_abs();
+    let q = ((u as u128 * mu64) >> 64) as u64;
+    let mut r = u - q * p;
+    if r >= p {
+        r -= p;
+    }
+    if neg && r != 0 {
+        (p - r) as i32
+    } else {
+        r as i32
+    }
+}
+
 struct OzakiTables {
-    sqrt_neg1: [i64; NUM_MOD],
-    inv2: [i64; NUM_MOD],
-    inv2s: [i64; NUM_MOD],
-    garner_inv: [[i64; NUM_MOD]; NUM_MOD],
+    sqrt_neg1: [i32; NUM_MOD],
+    inv2: [i32; NUM_MOD],
+    inv2s: [i32; NUM_MOD],
+    mu32: [u64; NUM_MOD],
+    mu64: [u128; NUM_MOD],
+    garner_inv: [[i32; NUM_MOD]; NUM_MOD],
     prefix_f64: [f64; NUM_MOD],
-    half_p: [i64; NUM_MOD],
+    half_p: [i32; NUM_MOD],
+    bf16_lut: [[u16; 512]; NUM_MOD],
 }
 
 impl OzakiTables {
     fn new() -> Self {
-        let mut sqrt_neg1 = [0i64; NUM_MOD];
-        let mut inv2 = [0i64; NUM_MOD];
-        let mut inv2s = [0i64; NUM_MOD];
-        let mut garner_inv = [[0i64; NUM_MOD]; NUM_MOD];
+        let mut sqrt_neg1 = [0i32; NUM_MOD];
+        let mut inv2 = [0i32; NUM_MOD];
+        let mut inv2s = [0i32; NUM_MOD];
+        let mut mu32 = [0u64; NUM_MOD];
+        let mut mu64 = [0u128; NUM_MOD];
+        let mut garner_inv = [[0i32; NUM_MOD]; NUM_MOD];
         let mut prefix_f64 = [0.0f64; NUM_MOD];
-        let mut half_p = [0i64; NUM_MOD];
+        let mut half_p = [0i32; NUM_MOD];
+        let mut bf16_lut = [[0u16; 512]; NUM_MOD];
 
         let mut prod = 1.0f64;
         for i in 0..NUM_MOD {
@@ -147,11 +179,17 @@ impl OzakiTables {
             sqrt_neg1[i] = s;
             inv2[i] = mod_inv(2, p);
             inv2s[i] = mod_inv((2 * s) % p, p);
+            mu32[i] = (1u64 << 32) / (p as u64);
+            mu64[i] = (1u128 << 64) / (p as u128);
             half_p[i] = p / 2;
             prefix_f64[i] = prod;
             prod *= p as f64;
             for j in 0..i {
                 garner_inv[i][j] = mod_inv(PRIMES[j], p);
+            }
+            for r in 0..p as usize {
+                let centered = if r as i32 > p / 2 { r as i32 - p } else { r as i32 };
+                bf16_lut[i][r] = ((centered as f32).to_bits() >> 16) as u16;
             }
         }
 
@@ -159,25 +197,14 @@ impl OzakiTables {
             sqrt_neg1,
             inv2,
             inv2s,
+            mu32,
+            mu64,
             garner_inv,
             prefix_f64,
             half_p,
+            bf16_lut,
         }
     }
-}
-
-#[inline(always)]
-fn i32_to_bf16_u16(v: i32) -> u16 {
-    ((v as f32).to_bits() >> 16) as u16
-}
-
-#[inline(always)]
-fn center_mod(x: i64, p: i64) -> i32 {
-    let mut r = x.rem_euclid(p);
-    if r > p / 2 {
-        r -= p;
-    }
-    r as i32
 }
 
 fn scale_matrix(re: &[f64], im: &[f64]) -> (Vec<i64>, Vec<i64>, f64) {
@@ -192,9 +219,7 @@ fn scale_matrix(re: &[f64], im: &[f64]) -> (Vec<i64>, Vec<i64>, f64) {
     (r_int, i_int, scale)
 }
 
-/// Encode 256x256 complex128 A, B directly into 32-tile XDNA 2 DMA buffers:
-///   a_out: (120 groups, 4 k-tiles, 4 m-rows, 4096) bf16 (4x8 micro-tiles)
-///   b_out: (120 groups, 4 k-tiles, 4096) bf16           (8x8 micro-tiles, broadcast 4x)
+/// Zero-copy Barrett-reduced encode directly into XRT DMA buffers.
 fn encode_32tile_zero_copy(
     tbl: &OzakiTables,
     ar_f: &[f64],
@@ -207,76 +232,93 @@ fn encode_32tile_zero_copy(
     let (ar, ai, sa) = scale_matrix(ar_f, ai_f);
     let (br, bi, sb) = scale_matrix(br_f, bi_f);
 
-    // Parallelize across the 15 primes (each prime owns 2 branches = 8 groups of 120)
     let a_chunk = 8 * K_TILES * A_SLAB_ELEMS;
     let b_chunk = 8 * K_TILES * TILE_ELEMS;
 
     std::thread::scope(|scope| {
-        let a_chunks = a_out.chunks_exact_mut(a_chunk);
-        let b_chunks = b_out.chunks_exact_mut(b_chunk);
-
-        for (idx, (a_prime_out, b_prime_out)) in a_chunks.zip(b_chunks).enumerate() {
+        for (idx, (a_prime_out, b_prime_out)) in a_out
+            .chunks_exact_mut(a_chunk)
+            .zip(b_out.chunks_exact_mut(b_chunk))
+            .enumerate()
+        {
             let ar = &ar;
             let ai = &ai;
             let br = &br;
             let bi = &bi;
-            let p = PRIMES[idx];
-            let s = tbl.sqrt_neg1[idx];
+            let p = PRIMES[idx] as u32;
+            let p64 = p as u64;
+            let s = tbl.sqrt_neg1[idx] as u32;
+            let mu32 = tbl.mu32[idx];
+            let mu64 = tbl.mu64[idx];
+            let lut = &tbl.bf16_lut[idx];
 
             scope.spawn(move || {
-                // Pre-pack A_branch (4_k, 4_m, 4096) once per branch, then copy to 4 n_tiles
-                let mut a_packed_branch = vec![0u16; K_TILES * A_SLAB_ELEMS];
+                // Compute both + and - branches in a SINGLE pass over ar/ai (halves Barrett ops!)
+                let mut a_plus = vec![0u16; K_TILES * A_SLAB_ELEMS];
+                let mut a_minus = vec![0u16; K_TILES * A_SLAB_ELEMS];
 
-                for (b_local, sign) in [(0usize, 1i64), (1usize, -1i64)] {
-                    // Pack A into (4_k, 4_m, 16_mi, 8_ki, 4_r, 8_c)
-                    for kt in 0..K_TILES {
-                        for mt in 0..GRID {
-                            let dst = &mut a_packed_branch
-                                [(kt * NUM_ROWS + mt) * TILE_ELEMS..][..TILE_ELEMS];
-                            let mut pos = 0;
-                            for mi in 0..16 {
-                                for ki in 0..8 {
-                                    for r in 0..4 {
-                                        let row = mt * TILE + mi * 4 + r;
-                                        let row_off = row * DIM + kt * TILE + ki * 8;
-                                        for c in 0..8 {
-                                            let off = row_off + c;
-                                            let v = ar[off].rem_euclid(p)
-                                                + sign * s * ai[off].rem_euclid(p);
-                                            dst[pos] = i32_to_bf16_u16(center_mod(v, p));
-                                            pos += 1;
+                for kt in 0..K_TILES {
+                    for mt in 0..GRID {
+                        let base = (kt * NUM_ROWS + mt) * TILE_ELEMS;
+                        let dst_p = &mut a_plus[base..base + TILE_ELEMS];
+                        let dst_m = &mut a_minus[base..base + TILE_ELEMS];
+                        let mut pos = 0;
+                        for mi in 0..16 {
+                            for ki in 0..8 {
+                                for r in 0..4 {
+                                    let row_off = (mt * TILE + mi * 4 + r) * DIM + kt * TILE + ki * 8;
+                                    for c in 0..8 {
+                                        let off = row_off + c;
+                                        let rp = barrett_i64_pos(ar[off], p64, mu64) as u32;
+                                        let ip = barrett_i64_pos(ai[off], p64, mu64) as u32;
+                                        let sip = barrett_u32(s * ip, p, mu32) as u32;
+                                        let mut vp = rp + sip;
+                                        if vp >= p {
+                                            vp -= p;
                                         }
+                                        let vm = if rp >= sip { rp - sip } else { rp + p - sip };
+                                        dst_p[pos] = lut[vp as usize];
+                                        dst_m[pos] = lut[vm as usize];
+                                        pos += 1;
                                     }
                                 }
                             }
                         }
                     }
+                }
 
-                    // Fill 4 n_tile groups for this branch
-                    for nt in 0..GRID {
-                        let g_local = b_local * GRID + nt;
-                        let a_dst = &mut a_prime_out
-                            [g_local * K_TILES * A_SLAB_ELEMS..][..K_TILES * A_SLAB_ELEMS];
-                        a_dst.copy_from_slice(&a_packed_branch);
+                let (b_plus_half, b_minus_half) =
+                    b_prime_out.split_at_mut(GRID * K_TILES * TILE_ELEMS);
+                for nt in 0..GRID {
+                    let g_p = nt;
+                    let g_m = GRID + nt;
+                    a_prime_out[g_p * K_TILES * A_SLAB_ELEMS..][..K_TILES * A_SLAB_ELEMS]
+                        .copy_from_slice(&a_plus);
+                    a_prime_out[g_m * K_TILES * A_SLAB_ELEMS..][..K_TILES * A_SLAB_ELEMS]
+                        .copy_from_slice(&a_minus);
 
-                        // Pack B (4_k, 8_ki, 8_ni, 8_r, 8_c) directly into b_prime_out
-                        let b_dst = &mut b_prime_out
-                            [g_local * K_TILES * TILE_ELEMS..][..K_TILES * TILE_ELEMS];
-                        for kt in 0..K_TILES {
-                            let dst = &mut b_dst[kt * TILE_ELEMS..][..TILE_ELEMS];
-                            let mut pos = 0;
-                            for ki in 0..8 {
-                                for ni in 0..8 {
-                                    for r in 0..8 {
-                                        let row = kt * TILE + ki * 8 + r;
-                                        let row_off = row * DIM + nt * TILE + ni * 8;
-                                        for c in 0..8 {
-                                            let off = row_off + c;
-                                            let v = br[off].rem_euclid(p)
-                                                + sign * s * bi[off].rem_euclid(p);
-                                            dst[pos] = i32_to_bf16_u16(center_mod(v, p));
-                                            pos += 1;
+                    let b_p_dst = &mut b_plus_half[nt * K_TILES * TILE_ELEMS..][..K_TILES * TILE_ELEMS];
+                    let b_m_dst = &mut b_minus_half[nt * K_TILES * TILE_ELEMS..][..K_TILES * TILE_ELEMS];
+                    for kt in 0..K_TILES {
+                        let base = kt * TILE_ELEMS;
+                        let mut pos = 0;
+                        for ki in 0..8 {
+                            for ni in 0..8 {
+                                for r in 0..8 {
+                                    let row_off = (kt * TILE + ki * 8 + r) * DIM + nt * TILE + ni * 8;
+                                    for c in 0..8 {
+                                        let off = row_off + c;
+                                        let rp = barrett_i64_pos(br[off], p64, mu64) as u32;
+                                        let ip = barrett_i64_pos(bi[off], p64, mu64) as u32;
+                                        let sip = barrett_u32(s * ip, p, mu32) as u32;
+                                        let mut vp = rp + sip;
+                                        if vp >= p {
+                                            vp -= p;
                                         }
+                                        let vm = if rp >= sip { rp - sip } else { rp + p - sip };
+                                        b_p_dst[base + pos] = lut[vp as usize];
+                                        b_m_dst[base + pos] = lut[vm as usize];
+                                        pos += 1;
                                     }
                                 }
                             }
@@ -290,15 +332,20 @@ fn encode_32tile_zero_copy(
     sa * sb
 }
 
+/// Fast Barrett Garner CRT with O(15) in-place mixed-radix borrow negation (zero idiv!).
 #[inline(always)]
-fn garner_element(tbl: &OzakiTables, res: &[i64; NUM_MOD], inv_scale: f64) -> f64 {
-    let mut v = [0i64; NUM_MOD];
+fn garner_element_fast(tbl: &OzakiTables, res: &[i32; NUM_MOD], inv_scale: f64) -> f64 {
+    let mut v = [0i32; NUM_MOD];
     v[0] = res[0];
     for i in 1..NUM_MOD {
         let p = PRIMES[i];
+        let pu = p as u32;
+        let mu = tbl.mu32[i];
         let mut t = res[i];
         for j in 0..i {
-            t = ((t - v[j]) * tbl.garner_inv[i][j]).rem_euclid(p);
+            // v[j] < PRIMES[0] = 509 < 2 * PRIMES[i] (min 2*317 = 634), so +2*p is always >= 0!
+            let diff = (t - v[j] + 2 * p) as u32;
+            t = barrett_u32(diff * (tbl.garner_inv[i][j] as u32), pu, mu);
         }
         v[i] = t;
     }
@@ -314,32 +361,24 @@ fn garner_element(tbl: &OzakiTables, res: &[i64; NUM_MOD], inv_scale: f64) -> f6
         }
     }
 
-    let v_mag = if is_neg {
-        let mut vn = [0i64; NUM_MOD];
-        let mut r0 = PRIMES[0] - res[0];
-        if r0 == PRIMES[0] {
-            r0 = 0;
-        }
-        vn[0] = r0;
-        for i in 1..NUM_MOD {
-            let p = PRIMES[i];
-            let mut t = p - res[i];
-            if t == p {
-                t = 0;
+    // O(15) in-place mixed-radix negation with borrow (replaces second Garner pass!)
+    if is_neg {
+        let mut borrow = 0i32;
+        for i in 0..NUM_MOD {
+            let d = -v[i] - borrow;
+            if d < 0 {
+                v[i] = d + PRIMES[i];
+                borrow = 1;
+            } else {
+                v[i] = d;
+                borrow = 0;
             }
-            for j in 0..i {
-                t = ((t - vn[j]) * tbl.garner_inv[i][j]).rem_euclid(p);
-            }
-            vn[i] = t;
         }
-        vn
-    } else {
-        v
-    };
+    }
 
     let mut mag = 0.0f64;
     for i in 0..NUM_MOD {
-        mag += (v_mag[i] as f64) * tbl.prefix_f64[i];
+        mag += (v[i] as f64) * tbl.prefix_f64[i];
     }
     if is_neg {
         -mag * inv_scale
@@ -348,7 +387,6 @@ fn garner_element(tbl: &OzakiTables, res: &[i64; NUM_MOD], inv_scale: f64) -> f6
     }
 }
 
-/// Multi-threaded decode of 32-tile NPU FP32 output -> 256x256 complex128 (cr, ci).
 fn decode_32tile_crt(
     tbl: &OzakiTables,
     c_in: &[f32],
@@ -361,14 +399,15 @@ fn decode_32tile_crt(
     let rows_per_thread = DIM / n_threads;
 
     std::thread::scope(|scope| {
-        let cr_chunks = cr_out.chunks_exact_mut(rows_per_thread * DIM);
-        let ci_chunks = ci_out.chunks_exact_mut(rows_per_thread * DIM);
-
-        for (tid, (cr_slice, ci_slice)) in cr_chunks.zip(ci_chunks).enumerate() {
+        for (tid, (cr_slice, ci_slice)) in cr_out
+            .chunks_exact_mut(rows_per_thread * DIM)
+            .zip(ci_out.chunks_exact_mut(rows_per_thread * DIM))
+            .enumerate()
+        {
             let row_start = tid * rows_per_thread;
             scope.spawn(move || {
-                let mut res_r = [0i64; NUM_MOD];
-                let mut res_i = [0i64; NUM_MOD];
+                let mut res_r = [0i32; NUM_MOD];
+                let mut res_i = [0i32; NUM_MOD];
 
                 for dr in 0..rows_per_thread {
                     let row = row_start + dr;
@@ -386,23 +425,40 @@ fn decode_32tile_crt(
 
                         for idx in 0..NUM_MOD {
                             let p = PRIMES[idx];
+                            let pu = p as u32;
+                            let mu = tbl.mu32[idx];
                             let g_plus = (2 * idx) * GRID + nt;
                             let g_minus = (2 * idx + 1) * GRID + nt;
-                            let cp_val = c_in
+                            let cp_raw = c_in
                                 [(g_plus * NUM_ROWS + mt) * TILE_ELEMS + elem_in_tile]
-                                .round() as i64;
-                            let cm_val = c_in
+                                .round() as i32;
+                            let cm_raw = c_in
                                 [(g_minus * NUM_ROWS + mt) * TILE_ELEMS + elem_in_tile]
-                                .round() as i64;
-                            let cp = cp_val.rem_euclid(p);
-                            let cm = cm_val.rem_euclid(p);
-                            res_r[idx] = ((cp + cm) * tbl.inv2[idx]).rem_euclid(p);
-                            res_i[idx] = ((cp - cm) * tbl.inv2s[idx]).rem_euclid(p);
+                                .round() as i32;
+
+                            // Signed Barrett mod p for |c| < 2^24
+                            let cp = if cp_raw >= 0 {
+                                barrett_u32(cp_raw as u32, pu, mu)
+                            } else {
+                                let r = barrett_u32((-cp_raw) as u32, pu, mu);
+                                if r == 0 { 0 } else { p - r }
+                            };
+                            let cm = if cm_raw >= 0 {
+                                barrett_u32(cm_raw as u32, pu, mu)
+                            } else {
+                                let r = barrett_u32((-cm_raw) as u32, pu, mu);
+                                if r == 0 { 0 } else { p - r }
+                            };
+
+                            let sum = (cp + cm) as u32;
+                            let diff = (cp - cm + p) as u32;
+                            res_r[idx] = barrett_u32(sum * (tbl.inv2[idx] as u32), pu, mu);
+                            res_i[idx] = barrett_u32(diff * (tbl.inv2s[idx] as u32), pu, mu);
                         }
 
                         let out_idx = dr * DIM + col;
-                        cr_slice[out_idx] = garner_element(tbl, &res_r, inv_scale);
-                        ci_slice[out_idx] = garner_element(tbl, &res_i, inv_scale);
+                        cr_slice[out_idx] = garner_element_fast(tbl, &res_r, inv_scale);
+                        ci_slice[out_idx] = garner_element_fast(tbl, &res_i, inv_scale);
                     }
                 }
             });
@@ -457,7 +513,6 @@ fn main() {
 
     let tbl = OzakiTables::new();
 
-    // Deterministic pseudo-random complex128 256x256 matrices (normalized)
     let mut seed: u64 = 0x1234_5678_9abc_def0;
     let mut next_f64 = || -> f64 {
         seed ^= seed << 13;
@@ -472,9 +527,7 @@ fn main() {
     let br: Vec<f64> = (0..DIM * DIM).map(|_| next_f64() * scale_norm).collect();
     let bi: Vec<f64> = (0..DIM * DIM).map(|_| next_f64() * scale_norm).collect();
 
-    let t_cpu0 = Instant::now();
     let (ref_r, ref_i) = cpu_complex_gemm(&ar, &ai, &br, &bi);
-    let t_cpu_ms = t_cpu0.elapsed().as_secs_f64() * 1e3;
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let build_dir = manifest_dir.parent().unwrap().join("build");
@@ -483,7 +536,7 @@ fn main() {
 
     let mut cr = vec![0.0f64; DIM * DIM];
     let mut ci = vec![0.0f64; DIM * DIM];
-    let bf16_flops = (CALLS * 2 * DIM * DIM * DIM) as f64; // 1.0066 GFLOPs
+    let bf16_flops = (CALLS * 2 * DIM * DIM * DIM) as f64;
 
     if cpu_only {
         let mut a_buf = vec![0u16; TOTAL_A_ELEMS];
@@ -491,8 +544,11 @@ fn main() {
         let t0 = Instant::now();
         let combined_scale = encode_32tile_zero_copy(&tbl, &ar, &ai, &br, &bi, &mut a_buf, &mut b_buf);
         let t_enc_ms = t0.elapsed().as_secs_f64() * 1e3;
-        println!("Rust encode_32tile_zero_copy: {t_enc_ms:.3} ms (scale={combined_scale:.3e})");
-        println!("CPU reference ZGEMM (16t):    {t_cpu_ms:.3} ms");
+        let c_dummy = vec![0.0f32; TOTAL_C_ELEMS];
+        let t1 = Instant::now();
+        decode_32tile_crt(&tbl, &c_dummy, combined_scale, &mut cr, &mut ci);
+        let t_dec_ms = t1.elapsed().as_secs_f64() * 1e3;
+        println!("Barrett Rust encode: {t_enc_ms:.3} ms | Barrett Rust CRT decode: {t_dec_ms:.3} ms");
         return;
     }
 
@@ -501,13 +557,14 @@ fn main() {
     let b_slice = unsafe { std::slice::from_raw_parts_mut(npu.b_map, TOTAL_B_ELEMS) };
     let c_slice = unsafe { std::slice::from_raw_parts(npu.c_map, TOTAL_C_ELEMS) };
 
-    // 1. Zero-copy encode directly into XRT DMA buffers
+    // Warmup encode + run + decode
+    let combined_scale = encode_32tile_zero_copy(&tbl, &ar, &ai, &br, &bi, a_slice, b_slice);
+    npu.run(true);
+    decode_32tile_crt(&tbl, c_slice, combined_scale, &mut cr, &mut ci);
+
     let t_enc0 = Instant::now();
     let combined_scale = encode_32tile_zero_copy(&tbl, &ar, &ai, &br, &bi, a_slice, b_slice);
     let t_enc_ms = t_enc0.elapsed().as_secs_f64() * 1e3;
-
-    // 2. Warmup + live 32-tile NPU execution
-    npu.run(true);
 
     let mut full_times = Vec::with_capacity(iters);
     for _ in 0..iters {
@@ -527,14 +584,12 @@ fn main() {
     res_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let t_npu_res = res_times[iters / 2];
 
-    // 3. Multi-threaded pure-Rust sign-aware Garner CRT decode
     let t_dec0 = Instant::now();
     decode_32tile_crt(&tbl, c_slice, combined_scale, &mut cr, &mut ci);
     let t_dec_ms = t_dec0.elapsed().as_secs_f64() * 1e3;
 
     drop(npu);
 
-    // 4. Verify accuracy vs CPU complex128 reference
     let mut err_sq = 0.0f64;
     let mut ref_sq = 0.0f64;
     let mut max_err = 0.0f64;
@@ -549,11 +604,11 @@ fn main() {
     let rel_l2 = (err_sq / ref_sq).sqrt();
 
     let total_e2e = t_enc_ms + t_npu_full + t_dec_ms;
-    println!("=== Direct Rust -> XRT -> 32-Tile XDNA 2 BF16 2M Ozaki-II ===");
+    println!("=== Direct Rust (Barrett) -> XRT -> 32-Tile XDNA 2 BF16 2M Ozaki-II ===");
     println!("Matrix shape:             256x256x256 complex128 (zero Python!)");
     println!("Relative L2 error:        {rel_l2:.3e}  (complex128 eps = 2.22e-16)");
     println!("Max abs error:            {max_err:.3e}");
-    println!("Rust zero-copy encode:    {t_enc_ms:.3} ms");
+    println!("Barrett zero-copy encode: {t_enc_ms:.3} ms");
     println!(
         "NPU 32-tile (w/ sync):    {t_npu_full:.3} ms  ({:.1} GFLOPS bf16)",
         bf16_flops / (t_npu_full * 1e-3) / 1e9
@@ -562,6 +617,6 @@ fn main() {
         "NPU 32-tile (resident):   {t_npu_res:.3} ms  ({:.1} GFLOPS bf16)",
         bf16_flops / (t_npu_res * 1e-3) / 1e9
     );
-    println!("Rust Garner CRT decode:   {t_dec_ms:.3} ms");
-    println!("Total end-to-end (Rust):  {total_e2e:.3} ms  (vs Python ~324 ms!)");
+    println!("Barrett Garner CRT:       {t_dec_ms:.3} ms");
+    println!("Total end-to-end (Rust):  {total_e2e:.3} ms");
 }

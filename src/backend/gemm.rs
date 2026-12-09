@@ -33,6 +33,12 @@ pub(crate) fn gemm_tn<const CONJ_Y: bool>(
         out.fill(ZERO);
         return;
     }
+    #[cfg(feature = "npu")]
+    if r * m * n >= crate::npu::min_npu_gemm_work()
+        && crate::npu::zgemm_tn::<CONJ_Y>(out, x, y, r, m, n)
+    {
+        return;
+    }
     #[cfg(feature = "parallel")]
     if r * m * n >= MIN_FAER_GEMM_WORK {
         use faer::linalg::matmul::matmul;
@@ -73,6 +79,12 @@ pub(crate) fn gemm_nn(
     }
     if k == 0 {
         out.fill(ZERO);
+        return;
+    }
+    #[cfg(feature = "npu")]
+    if m * k * n >= crate::npu::min_npu_gemm_work()
+        && crate::npu::zgemm_nn(out, x, y, m, k, n)
+    {
         return;
     }
     #[cfg(feature = "parallel")]

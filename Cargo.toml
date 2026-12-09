@@ -63,6 +63,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(prism_lowered_thresholds)"
 default = ["parallel"]
 parallel = ["rayon", "faer"]
 gpu = ["dep:cudarc", "dep:libloading"]
+npu = []
 distributed = []
 distributed-mpi = ["distributed", "dep:mpi"]
 bench-fast = []
